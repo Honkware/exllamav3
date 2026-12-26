@@ -125,10 +125,31 @@ def trellis_words(K) -> int:
 @lru_cache
 def get_temp_buffers_frac(device, ka: int):
     edges = 65536 >> ka
-    temp_costs = torch.zeros((128, 2, edges), dtype = torch.half, device = device)
+    dev = torch.device(device)
+    if dev.type == "cuda":
+        mp_count = torch.cuda.get_device_properties(dev).multi_processor_count
+        blocks_per_sm = 2 if ka >= 3 else 1
+        target = max(128, blocks_per_sm * mp_count)
+        free, _ = device_mem_info(dev)
+        # Each tile in temp_edges is 256 * 2048 * 2 B = 1 MiB (+ small temp_costs)
+        vram_cap = max(128, int(free // (16 * (1 << 20)))) if free > 0 else 128
+        wave = min(target, vram_cap)
+    else:
+        wave = 128
+    temp_costs = torch.zeros((wave, 2, edges), dtype = torch.half, device = device)
     # One, two or four bits per winning branch, at most 2048 shorts per step (QTF_HISTORY_WORDS).
-    temp_edges = torch.empty((128, 256, 2048), dtype = torch.short, device = device)
+    temp_edges = torch.empty((wave, 256, 2048), dtype = torch.short, device = device)
     return temp_costs, temp_edges
+
+
+def _batch_chunk_elems(device, base: int = 32 << 20, cap: int = 256 << 20) -> int:
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        return base
+    free, _ = device_mem_info(dev)
+    if free <= 0:
+        return base
+    return max(base, min(cap, int(free // 24)))
 
 
 def clear_temp_buffers():
@@ -1098,7 +1119,7 @@ def ldlq_batched(
 
 finalize_capture_H_mutex = threading.Lock()
 
-def finalize_capture_H(H_data: dict, quant_args: dict, verbose: bool):
+def finalize_capture_H(H_data: dict, quant_args: dict, verbose: bool, keep_on_device: bool = False):
     # Per-H_data lock: distinct per-expert Hessians finalize concurrently across GPU worker threads
     # without serializing on a single global mutex, while shared H_data dicts still finalize once.
     with finalize_capture_H_mutex:
@@ -1195,7 +1216,7 @@ def finalize_capture_H(H_data: dict, quant_args: dict, verbose: bool):
         H_data["L"] = L
 
         # H is no longer needed except to compute proxy error so move to CPU
-        if not NO_SWAP:
+        if not NO_SWAP and not keep_on_device:
             H = H.cpu()
         H_data["H"] = H
 
@@ -1719,8 +1740,8 @@ def scaled_ldl_batch(H_orig_list: list[torch.Tensor], su_list: list[torch.Tensor
     load_linalg(device)
 
     Ls = torch.empty((B, k, k), dtype = torch.float, device = device)
-    # Cap per-chunk working set to ~128 MiB of (C, k, k) fp32 matrices
-    chunk = max(1, min(B, (32 << 20) // max(k * k, 1)))
+    # Cap per-chunk working set dynamically to fit free VRAM
+    chunk = max(1, min(B, _batch_chunk_elems(device) // max(k * k, 1)))
     dr_m = torch.arange(m, device = device)
     H_shared = H_orig_list[0] if shared_H else None
 
@@ -1914,8 +1935,8 @@ def refit_scales_batch(
             return (H_shared @ X_b.transpose(0, 1).reshape(k, C_ * n)).view(k, C_, n).transpose(0, 1).contiguous()
         return torch.bmm(H_b, X_b)
 
-    # Cap per-chunk (C, k, k) solve working set to ~128 MiB
-    chunk = max(1, min(B, (32 << 20) // max(k * k, k * n, 1)))
+    # Cap per-chunk (C, k, k) solve working set dynamically to fit free VRAM
+    chunk = max(1, min(B, _batch_chunk_elems(dev) // max(k * k, k * n, 1)))
     su_out = [None] * B
     sv_out = [None] * B
     err_out = [0.0] * B
@@ -2341,6 +2362,10 @@ def quantize_exl3_batch(
 
         # Finalize Hessians, replicating the serial path's per-tensor RNG stream. Fallback tensors are
         # handled individually by quantize_exl3
+        free_vram = device_mem_info(device)[0] if device.type == "cuda" else 0
+        keep_local_H = (not shared_H) and (
+            n_t * size_k * size_k * 4 <= min(512 << 20, max(64 << 20, int(free_vram // 8)))
+        )
         finalized = []
         batch_idx = []
         for t in range(n_t):
@@ -2351,7 +2376,9 @@ def quantize_exl3_batch(
             # device, which would otherwise factor every tensor of the layer for all threads
             if "H_swap_device" in H_datas[t]:
                 H_datas[t]["H_swap_device"] = device
-            q_fallback, H, L, su, H_diag = finalize_capture_H(H_datas[t], qa, verbose)
+            q_fallback, H, L, su, H_diag = finalize_capture_H(
+                H_datas[t], qa, verbose, keep_on_device = keep_local_H
+            )
             if q_fallback:
                 finalized.append(None)
             else:
@@ -2413,7 +2440,6 @@ def quantize_exl3_batch(
         # the loser's tensor is simply collected
         dev_cache = H_datas[batch_idx[0]].setdefault("dev_cache", {}) if shared_H else None
         orig_H_local = {}
-        keep_local_H = (not shared_H) and (len(batch_idx) * size_k * size_k * 4 <= (64 << 20))
         if shared_H and not scaled:
             L = dev_cache.get(("L", device.index))
             if L is None:
@@ -2506,6 +2532,18 @@ def quantize_exl3_batch(
                     weight_rs[bi_map[t]] = None
         orig_H_local.clear()
 
+        # Batched single-launch pack_trellis for uniform-shape groups
+        packed_list = None
+        if len(batch_idx) > 1 and all(
+            enc is not None and enc.shape == encodeds[0].shape and enc.device == encodeds[0].device
+            for enc in encodeds
+        ):
+            tk, tn, tw = encodeds[0].shape
+            enc_stack = torch.stack(encodeds, dim = 0).contiguous()
+            packed_all = pack_trellis(enc_stack.view(len(batch_idx) * tk, tn, tw), qa0)
+            packed_list = [p.contiguous() for p in packed_all.view(len(batch_idx), tk, tn, -1).unbind(0)]
+            del enc_stack, packed_all
+
         # Per-tensor metrics and packing
         Hd = None
         for bi, t in enumerate(batch_idx):
@@ -2558,7 +2596,7 @@ def quantize_exl3_batch(
 
             suh = su.flatten().contiguous().to(dtype = torch.half, copy = True)
             svh = sv.flatten().contiguous().to(dtype = torch.half, copy = True)
-            trellis = pack_trellis(encodeds[bi].contiguous(), qa)
+            trellis = packed_list[bi] if packed_list is not None else pack_trellis(encodeds[bi].contiguous(), qa)
             encodeds[bi] = None
 
             out_tensors = {

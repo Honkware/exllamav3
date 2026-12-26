@@ -12,7 +12,7 @@ from ..util.memory import is_integrated_device
 from ..modules.quant.exl3_lib.hessian_packed import packed_numel
 from ..modules.quant import LinearFP16, LinearEXL3
 from ..util.progress import ProgressBar
-from ..util.memory import free_mem, malloc_trim
+from ..util.memory import device_mem_info, free_mem, malloc_trim
 from ..util import Timer, human_time
 from ..util.tensor import save_tensor_image
 from ..util.measures import cosine_error, sqnr
@@ -660,7 +660,34 @@ def print_quantized_linear(config, linear, quant_args, proxy_err, time_str = "")
     )
 
 
-def group_quant_linears(linears, strategy, capture_H, max_cat_cols = 32768, max_stack = 16):
+def _linear_has_hout(args, linear) -> bool:
+    if not args.get("hessians_two_sided") or not args.get("hessians"):
+        return False
+    path = os.path.join(args["hessians"], linear.key + ".safetensors")
+    if not os.path.exists(path):
+        return False
+    try:
+        with safe_open(path, framework = "pt", device = "cpu") as f:
+            return "hout" in f.keys()
+    except Exception:
+        return False
+
+
+def _adaptive_max_stack(devices, base: int = 16, cap: int = 64) -> int:
+    if not devices:
+        return base
+    try:
+        free, _ = device_mem_info(devices[0])
+    except Exception:
+        return base
+    if free >= 48 * (1 << 30):
+        return cap
+    if free >= 24 * (1 << 30):
+        return min(cap, 32)
+    return base
+
+
+def group_quant_linears(linears, strategy, capture_H, max_cat_cols = 32768, max_stack = 16, singletons = None):
     """
     Partition linears into groups for batched quantization. Tensors sharing a Hessian (same qmap) at the same
     bitrate concatenate along out_features; leftover same-shape, same-bitrate tensors with individual Hessians
@@ -674,7 +701,7 @@ def group_quant_linears(linears, strategy, capture_H, max_cat_cols = 32768, max_
     shared = {}
     for linear in linears:
         K = strategy[linear.key]
-        if K == 16 or linear.qmap not in capture_H:
+        if K == 16 or linear.qmap not in capture_H or (singletons and id(linear) in singletons):
             groups.append([linear])
         else:
             shared.setdefault((linear.qmap, K, linear.in_features), []).append(linear)
@@ -768,8 +795,17 @@ def quantize_linears_single(args, linears, config, strategy, idx, devices, devic
     qmap_remaining = _qmap_refcounts(linears, capture_H)
 
     # Batched group quantization has no two-sided LDLQ: per-tensor path when precomputed Hessians are in play
-    allow_grouping = state is not None and not args["image_dump"] and not args["verbose"] and not args.get("hessians_two_sided")
-    groups = group_quant_linears(linears, strategy, capture_H if allow_grouping else None)
+    allow_grouping = state is not None and not args["image_dump"] and not args["verbose"]
+    hout_singletons = (
+        {id(l) for l in linears if _linear_has_hout(args, l)}
+        if (allow_grouping and args.get("hessians_two_sided"))
+        else None
+    )
+    groups = group_quant_linears(
+        linears, strategy, capture_H if allow_grouping else None,
+        max_stack = _adaptive_max_stack(devices),
+        singletons = hout_singletons,
+    )
 
     for group in groups:
         if len(group) > 1:
@@ -858,8 +894,17 @@ def quantize_linears_parallel(args, linears, config, strategy, idx, devices, dev
     out_hess = get_out_hessian_diags(args, linears)
     global curr_progress, max_progress
 
-    allow_grouping = state is not None and not args["verbose"] and not args.get("hessians_two_sided")
-    groups = group_quant_linears(linears, strategy, capture_H if allow_grouping else None)
+    allow_grouping = state is not None and not args["verbose"]
+    hout_singletons = (
+        {id(l) for l in linears if _linear_has_hout(args, l)}
+        if (allow_grouping and args.get("hessians_two_sided"))
+        else None
+    )
+    groups = group_quant_linears(
+        linears, strategy, capture_H if allow_grouping else None,
+        max_stack = _adaptive_max_stack(devices),
+        singletons = hout_singletons,
+    )
 
     # Dynamic work-stealing queue (largest groups first): avoids tail idle gaps when group counts
     # don't divide evenly across GPUs or device speeds vary between gate/up and down groups

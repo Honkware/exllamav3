@@ -1508,6 +1508,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         )
         sens_weights = None
         aff_w = None
+        routed_sel = None
+        routed_wt = None
         if has_local_router and params.get("activate_all_experts"):
             need_sens = "capture_sens" in params and self.gated
             if need_sens or aff is not None or latent_routed_cap:
@@ -1519,6 +1521,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                     sens_weights = routed_w
                 if latent_routed_cap:
                     routing_weights = routed_w.gather(1, selected_experts).to(routing_weights.dtype)
+                    routed_sel = sel
+                    routed_wt = w.float()
                 if aff is not None:
                     aff_w = routed_w.clamp_min(0)
                     # Keep the per-expert weight sums and a fixed random sample of (expert input, routing) rows
@@ -1597,19 +1601,22 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             fhs_ext = torch.zeros((y.shape[0] + 1, y.shape[1]), dtype = torch.float, device = y.device)
             final_hidden_states = fhs_ext[:y.shape[0]]
 
-            # Calibration capture with every expert active, output not needed (convert.py
-            # discards the capture pass's output and advances the state with the quantized
-            # layer): only the experts' input statistics matter. Every expert sees every row in
-            # order, so no gather; the down projection only needs its input captured, so no down
-            # matmul, no weighting and no scatter-add. The routed output stays zero, so not with a
-            # latent MoE, whose latent_out projection is calibrated on that output
+            # Calibration capture with every expert active, output not needed except for latent MoEs
+            # whose latent_out projection is calibrated on the true top-K routed sum: deduplicates input
+            # capture_H across experts and batches down bad_rows syncs into a single .tolist().
             capture_fast = (
                 params.get("capture_only") and params.get("activate_all_experts") and "capture" in params and
-                self.gated and self.latent_out is None and
+                (self.gated or self.gateless_act is not None) and
+                (self.latent_out is None or latent_routed_cap) and
                 (self.num_local_experts is None or self.num_local_experts == self.num_experts)
             )
             if capture_fast:
-                self._capture_all_experts(y, selected_experts, sens_weights, aff_w, params)
+                self._capture_all_experts(
+                    y, selected_experts, sens_weights, aff_w, params,
+                    routed_out = final_hidden_states if latent_routed_cap else None,
+                    routed_sel = routed_sel,
+                    routed_wt = routed_wt,
+                )
 
             # if self.routing_device is None or self.num_local_experts == self.num_experts:
             #     expert_mask = torch.nn.functional.one_hot(selected_experts, num_classes = self.num_local_experts)
@@ -2205,14 +2212,15 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         return final_hidden_states
 
 
-    def _capture_all_experts(self, y, selected_experts, sens_weights, aff_w, params):
+    def _capture_all_experts(
+        self, y, selected_experts, sens_weights, aff_w, params,
+        routed_out = None, routed_sel = None, routed_wt = None,
+    ):
         """
-        Calibration capture with every expert active when the routed output is not needed: for
-        each expert of the current capture pass (every row holds the same experts, see
-        capture_pass_experts) the gate/up inputs (all rows, as they are) and the down input (the
-        gated activation) are captured exactly as the general path does, with the same per-row
-        routing weights for the down Hessian and the same output-sensitivity capture, but without
-        the down matmul, the routing weighting and the scatter-add.
+        Calibration capture with every expert active when the routed output is not needed (or, for
+        latent MoEs, when routed_out is populated using only the true top-K routed assignments):
+        for each expert of the current capture pass the up/gate inputs (deduplicated per qmap) and
+        down input are captured with batched bad_rows syncs.
         """
         x = y if y.dtype == torch.half else y.half()
         experts = selected_experts[0].tolist()
@@ -2221,10 +2229,11 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
 
         # Deduplicate input capture_H across experts sharing the same qmap (typically all ups/gates
         # share one input qmap and receive the exact same x): call capture_H once per (qmap, width)
-        # instead of 2*E redundant count_inf_nan launches, while still running real Linear.forward
+        # instead of E (or 2*E) redundant count_inf_nan launches, while still running real Linear.forward
         groups = {}
         for e in experts:
-            for l in (self.ups[e], self.gates[e]):
+            projs = (self.ups[e], self.gates[e]) if self.gated else (self.ups[e],)
+            for l in projs:
                 if l.out_features and l.qmap and (pass_qmaps is None or l.qmap in pass_qmaps):
                     groups.setdefault((l.qmap, l.in_features), []).append(l)
         for (qmap, in_f), ls in groups.items():
@@ -2243,9 +2252,65 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 d["inf_nan"] += delta * rest
         no_cap_params = {k: v for k, v in params.items() if k != "capture"}
 
+        # Pre-partition top-K routed (token, expert, weight) assignments once when populating latent routed_out
+        r_tok = r_wt = r_offsets = None
+        if routed_out is not None and routed_sel is not None and routed_wt is not None and len(experts):
+            T_r = x.shape[0]
+            k_top = routed_sel.shape[1]
+            flat_s = routed_sel.reshape(-1).to(torch.long)
+            flat_w = routed_wt.reshape(-1).to(torch.float)
+            flat_t = torch.arange(T_r, device = x.device, dtype = torch.long).repeat_interleave(k_top)
+            n_exp = self.num_experts
+            valid = (flat_s >= 0) & (flat_s < n_exp)
+            if not bool(valid.all().item()):
+                flat_s = flat_s[valid]
+                flat_w = flat_w[valid]
+                flat_t = flat_t[valid]
+            if flat_s.numel():
+                # Match routed_w.scatter_(1, sel, w): if an expert appears twice in one token row, keep the last slot.
+                if k_top > 1:
+                    s_row = routed_sel.sort(dim = 1).values
+                    has_dup = bool((s_row[:, 1:] == s_row[:, :-1]).any().item())
+                else:
+                    has_dup = False
+                order = torch.argsort(flat_s, stable = True)
+                s_sorted = flat_s.index_select(0, order)
+                r_tok = flat_t.index_select(0, order)
+                r_wt = flat_w.index_select(0, order)
+                counts = torch.bincount(s_sorted, minlength = n_exp).tolist()
+                r_offsets = [0] * (n_exp + 1)
+                for ei in range(n_exp):
+                    r_offsets[ei + 1] = r_offsets[ei] + counts[ei]
+                if has_dup:
+                    # Rewrite each expert's slice to keep only the last weight per token (matches scatter_).
+                    tok_dedup = []
+                    wt_dedup = []
+                    new_off = [0] * (n_exp + 1)
+                    for ei in range(n_exp):
+                        a_o, b_o = r_offsets[ei], r_offsets[ei + 1]
+                        if a_o == b_o:
+                            new_off[ei + 1] = new_off[ei]
+                            continue
+                        te = r_tok[a_o:b_o]
+                        we = r_wt[a_o:b_o]
+                        if te.numel() > 1:
+                            # Since argsort is stable, later slots come later for equal tokens.
+                            # Keep the last occurrence per token.
+                            keep = torch.ones(te.numel(), dtype = torch.bool, device = te.device)
+                            dup_mask = te[:-1] == te[1:]
+                            keep[:-1] = ~dup_mask
+                            te = te[keep]
+                            we = we[keep]
+                        tok_dedup.append(te)
+                        wt_dedup.append(we)
+                        new_off[ei + 1] = new_off[ei] + te.numel()
+                    r_tok = torch.cat(tok_dedup) if tok_dedup else r_tok[:0]
+                    r_wt = torch.cat(wt_dedup) if wt_dedup else r_wt[:0]
+                    r_offsets = new_off
+
         # Pre-extract routed (expert, token) pairs once across all experts (1 sync instead of E)
         # so output sensitivity runs a single batched gated_act_slopes over only the routed rows
-        sens = params.get("capture_sens") if sens_weights is not None else None
+        sens = params.get("capture_sens") if (sens_weights is not None and self.gated) else None
         r_counts = None
         tok_all = exp_all = w_all = g_routed = u_routed = None
         if sens is not None and len(experts):
@@ -2262,7 +2327,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         down_bad = torch.zeros((len(experts),), dtype = torch.long, device = x.device)
         down_slots = []
         T = x.shape[0]
-        use_cpp = self._can_capture_cpp(x, experts, aff_w)
+        use_cpp = self.gated and routed_out is None and self._can_capture_cpp(x, experts, aff_w)
         if use_cpp:
             from .quant.fp16 import LinearFP16  # noqa: F401
             act_id = {"silu": 0, "gelu": 1, "relu2": 2, "swiglu_oai": 3, "swiglu_softcap": 4}[self.activation_fn]
@@ -2302,20 +2367,25 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             r_off = 0
             for j, e in enumerate(experts):
                 u = self.ups[e].forward(x, no_cap_params)
-                g = self.gates[e].forward(x, no_cap_params)
-                if r_counts is not None:
-                    cnt = r_counts[j]
-                    if cnt:
-                        if g_routed is None:
-                            total_r = tok_all.shape[0]
-                            g_routed = torch.empty((total_r, g.shape[-1]), dtype = g.dtype, device = g.device)
-                            u_routed = torch.empty((total_r, u.shape[-1]), dtype = u.dtype, device = u.device)
-                        rt = tok_all[r_off : r_off + cnt]
-                        torch.index_select(g, 0, rt, out = g_routed[r_off : r_off + cnt])
-                        torch.index_select(u, 0, rt, out = u_routed[r_off : r_off + cnt])
-                        r_off += cnt
-                a = u if self.interm_dtype == torch.half else torch.empty_like(u, dtype = torch.half)
-                self.activation_fn_call(g, u, a, self.act_limit)
+                if self.gated:
+                    g = self.gates[e].forward(x, no_cap_params)
+                    if r_counts is not None:
+                        cnt = r_counts[j]
+                        if cnt:
+                            if g_routed is None:
+                                total_r = tok_all.shape[0]
+                                g_routed = torch.empty((total_r, g.shape[-1]), dtype = g.dtype, device = g.device)
+                                u_routed = torch.empty((total_r, u.shape[-1]), dtype = u.dtype, device = u.device)
+                            rt = tok_all[r_off : r_off + cnt]
+                            torch.index_select(g, 0, rt, out = g_routed[r_off : r_off + cnt])
+                            torch.index_select(u, 0, rt, out = u_routed[r_off : r_off + cnt])
+                            r_off += cnt
+                    a = u if self.interm_dtype == torch.half else torch.empty_like(u, dtype = torch.half)
+                    self.activation_fn_call(g, u, a, self.act_limit)
+                else:
+                    a = self.gateless_act(u)
+                    if a.dtype != torch.half:
+                        a = a.half()
                 if a.shape[-1] < self.downs[e].in_features:
                     a = F.pad(a, (0, self.downs[e].in_features - a.shape[-1]))
                 down = self.downs[e]
@@ -2328,6 +2398,12 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                         params.pop("capture_row_w", None)
                     if cap[down.qmap]["first_key"] == down.key:
                         down_slots.append((j, down.qmap))
+                if r_offsets is not None and r_offsets[e] < r_offsets[e + 1]:
+                    a_o, b_o = r_offsets[e], r_offsets[e + 1]
+                    rt_e = r_tok[a_o:b_o]
+                    rw_e = r_wt[a_o:b_o]
+                    out_e = down.forward(a.index_select(0, rt_e), no_cap_params)
+                    routed_out.index_add_(0, rt_e, (out_e.float() * rw_e.unsqueeze(1)).to(routed_out.dtype))
 
         if down_slots:
             bad_list = down_bad.tolist()

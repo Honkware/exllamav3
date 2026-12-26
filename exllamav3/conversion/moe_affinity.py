@@ -23,9 +23,27 @@ softmax router the latter barely distinguishes the selected experts from the res
 import torch
 from ..modules.quant.exl3_lib import quantize as exl3_quantize
 from ..modules.quant.exl3_lib.hessian_packed import unpack
+from ..util.memory import device_mem_info
 
 EXPERT_BATCH = 16
+MAX_EXPERT_BATCH = 64
 ROW_CHUNK = 32768
+
+
+def _adaptive_expert_batch(device, k_dim: int, base: int = EXPERT_BATCH, cap: int = MAX_EXPERT_BATCH) -> tuple[int, bool]:
+    try:
+        free, _ = device_mem_info(device)
+    except Exception:
+        return base, exl3_quantize.NO_SWAP
+    if free <= 0:
+        return base, exl3_quantize.NO_SWAP
+    h_bytes = max(1, int(k_dim) * int(k_dim) * 4)
+    budget = min(512 << 20, max(64 << 20, int(free // 8)))
+    fit = budget // h_bytes
+    if fit >= base:
+        eff = min(cap, max(base, (fit // 16) * 16))
+        return int(eff), True
+    return base, exl3_quantize.NO_SWAP
 
 
 def make_store(eps: float, max_rows: int, total_rows: int, seed: int = 0):
@@ -102,41 +120,79 @@ def quantize_gate_up(module, linears: list, capture_H: dict, store: dict, quanti
         if shared.get("packed"):
             H_shared = unpack(H_shared, shared["n"])
         H_shared /= shared["count"]
+        eff_batch, keep_on_dev = _adaptive_expert_batch(device, H_shared.shape[0])
         p_mean = (st["psum"] / st["rows"]).to(device, torch.float)
+        p_mean_list = p_mean.tolist()
         X = torch.cat(st["x"]).to(device)
         S = torch.cat(st["sel"]).to(device)
         W = torch.cat(st["w"]).to(device)
         st = None
         n = X.shape[0]
+        k_top = S.shape[1] if S.ndim > 1 else 1
+        s_2d = S.view(n, k_top).to(torch.long)
+        w_2d = W.view(n, k_top).to(torch.float)
+        max_eid = max(e for e, _ in experts)
+        has_dup_slots = False
+        if n > 0 and k_top > 1:
+            s_row_sorted = s_2d.sort(dim = 1).values
+            has_dup_slots = bool((s_row_sorted[:, 1:] == s_row_sorted[:, :-1]).any().item())
+        flat_s = s_2d.reshape(-1)
+        flat_w = w_2d.reshape(-1)
+        tok_ids = torch.arange(n, device = device, dtype = torch.long).repeat_interleave(k_top)
+        valid_mask = (flat_s >= 0) & (flat_s <= max_eid)
+        if flat_s.numel() > 0 and not bool(valid_mask.all().item()):
+            flat_s = flat_s[valid_mask]
+            flat_w = flat_w[valid_mask]
+            tok_ids = tok_ids[valid_mask]
+        if flat_s.numel() > 0:
+            order = torch.argsort(flat_s, stable = True)
+            s_sorted = flat_s.index_select(0, order)
+            w_sorted = flat_w.index_select(0, order)
+            t_sorted = tok_ids.index_select(0, order)
+            counts = torch.bincount(s_sorted, minlength = max_eid + 1).cpu().tolist()
+        else:
+            w_sorted = flat_w
+            t_sorted = tok_ids
+            counts = [0] * (max_eid + 1)
+        offsets = [0] * (max_eid + 2)
+        for ei in range(max_eid + 1):
+            offsets[ei + 1] = offsets[ei] + counts[ei]
+
         print(f" -- Affinity Hessians: {m.key}, {len(experts)} experts, {n:,} sampled rows, eps {eps}", flush = True)
 
-        for b in range(0, len(experts), EXPERT_BATCH):
-            batch = experts[b : b + EXPERT_BATCH]
+        for b in range(0, len(experts), eff_batch):
+            batch = experts[b : b + eff_batch]
             local = {}
             sub = []
             saved = []
             for e, lins in batch:
-                # rows routed to expert e and their routing weights
-                p = p_mean[e].item()
-                hit = (S == e)
-                rows = hit.any(dim = 1).nonzero().flatten()
-                if p <= 0 or rows.numel() == 0:
+                p = float(p_mean_list[e])
+                a_off, b_off = offsets[e], offsets[e + 1]
+                if p <= 0 or a_off == b_off:
                     # Unrouted (or unsampled) expert: retain the unweighted shared Hessian (matching
                     # combine_down) instead of emitting a zero/underflowed matrix that triggers q_fallback
                     H = H_shared.clone()
                 else:
+                    t_e = t_sorted[a_off:b_off]
+                    w_e = w_sorted[a_off:b_off]
+                    if has_dup_slots and t_e.numel() > 1:
+                        uniq_t, inv_t = torch.unique_consecutive(t_e, return_inverse = True)
+                        if uniq_t.numel() != t_e.numel():
+                            w_acc = torch.zeros(uniq_t.numel(), dtype = w_e.dtype, device = device)
+                            w_acc.index_add_(0, inv_t, w_e)
+                            t_e, w_e = uniq_t, w_acc
+                    w_e = w_e.clamp_min_(0)
                     B = torch.zeros((X.shape[1], X.shape[1]), dtype = torch.float, device = device)
-                    for r in range(0, rows.numel(), ROW_CHUNK):
-                        ri = rows[r : r + ROW_CHUNK]
+                    for r in range(0, t_e.numel(), ROW_CHUNK):
+                        ri = t_e[r : r + ROW_CHUNK]
                         xc = X.index_select(0, ri).float()
-                        wc = (W.index_select(0, ri).float() * hit.index_select(0, ri)).sum(dim = 1, keepdim = True).clamp_min_(0)
+                        wc = w_e[r : r + ROW_CHUNK].unsqueeze(1)
                         B.addmm_((xc * wc).T, xc)
                     H = B.div_(n).add_(H_shared, alpha = eps * p)
                     del B
                 qmap = f"{shared_qmap}.aff{e}"
-                # Swapped like the captured Hessians, so the quantization thread moves it to its own device
                 local[qmap] = {
-                    "H": H if exl3_quantize.NO_SWAP else H.cpu(), "H_swap_device": device, "first_key": lins[0].key, "count": 1, "finalized": False,
+                    "H": H if keep_on_dev else H.cpu(), "H_swap_device": device, "first_key": lins[0].key, "count": 1, "finalized": False,
                     "num_total": 0, "inf_nan": torch.zeros(2, dtype = torch.long, device = device), "device": device,
                 }
                 del H
