@@ -300,3 +300,29 @@ def test_group_quant_linears_and_hout_cache_symlink_dedup(tmp_path: Path) -> Non
         assert len(cache.cache) == 1
         cache.release(downs[2:])
         assert len(cache.cache) == 0
+
+
+def test_hadamard_load_constants_thread_safe() -> None:
+    import concurrent.futures
+    import glob
+
+    had_path = _REPO_ROOT / "exllamav3" / "util" / "hadamard.py"
+    src = had_path.read_text(encoding="utf-8")
+    tree = ast.parse(src, filename=str(had_path))
+    # Drop the relative ext import so the module runs on CPU-only devboxes.
+    tree.body = [n for n in tree.body if not isinstance(n, ast.ImportFrom) or n.level == 0]
+    ns = {"__file__": str(had_path), "ext": types.SimpleNamespace(), "glob": glob}
+    exec(compile(tree, str(had_path), "exec"), ns)
+
+    barrier = threading.Barrier(16)
+
+    def _worker(_i: int):
+        barrier.wait()
+        h = ns["get_hadamard"](128)
+        assert h is not None and h.shape == (128, 128)
+        assert ns["primes"] is not None and len(ns["primes"]) > 0
+        return h
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+        mats = list(pool.map(_worker, range(16)))
+    assert all(torch.equal(m, mats[0]) for m in mats)

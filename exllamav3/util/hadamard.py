@@ -1,35 +1,42 @@
 from __future__ import annotations
 import torch
-import os, glob
+import os, glob, threading
 from functools import lru_cache
 from ..ext import exllamav3_ext as ext
 
-had_dict: dict[int: torch.Tensor] | None = {}
-primes: set[int]
+_constants_lock = threading.RLock()
+had_dict: dict[int, torch.Tensor] | None = {}
+primes: set[int] | None = None
 
 def load_constants():
     global had_dict, primes
 
-    module_dir = os.path.dirname(os.path.abspath(__file__))
-    had_dir = os.path.join(module_dir, "hadamard_data")
-    file_pattern = os.path.join(had_dir, "hadamard_*.txt")
-    files = glob.glob(file_pattern)
-    had_dict = {}
+    with _constants_lock:
+        if had_dict and primes is not None:
+            return
+        module_dir = os.path.dirname(os.path.abspath(__file__))
+        had_dir = os.path.join(module_dir, "hadamard_data")
+        file_pattern = os.path.join(had_dir, "hadamard_*.txt")
+        files = glob.glob(file_pattern)
+        new_had: dict[int, torch.Tensor] = {}
 
-    for file_path in files:
-        with open(file_path, 'r') as file:
-            lines = file.readlines()
-            lines = [line.strip() for line in lines if line.strip()]
-            dim = len(lines)
-            assert all(len(line) == dim for line in lines), "Non-square matrix in " + file_path
-            matrix = [[1 if char == '+' else -1 for char in line] for line in lines]
-            tensor = torch.tensor(matrix, dtype = torch.float16)
-            had_dict[dim] = tensor
+        for file_path in files:
+            with open(file_path, 'r') as file:
+                lines = file.readlines()
+                lines = [line.strip() for line in lines if line.strip()]
+                dim = len(lines)
+                assert all(len(line) == dim for line in lines), "Non-square matrix in " + file_path
+                matrix = [[1 if char == '+' else -1 for char in line] for line in lines]
+                tensor = torch.tensor(matrix, dtype = torch.float16)
+                new_had[dim] = tensor
 
-    prime_path = os.path.join(had_dir, "primes.txt")
-    with open(prime_path, "r") as f:
-        lines = f.readlines()
-        primes = set([int(line) for line in lines if line.strip()])
+        prime_path = os.path.join(had_dir, "primes.txt")
+        with open(prime_path, "r") as f:
+            lines = f.readlines()
+            new_primes = {int(line) for line in lines if line.strip()}
+
+        primes = new_primes
+        had_dict = new_had
 
 def sylvester(h: torch.Tensor):
     d = h.shape[0]
@@ -108,7 +115,7 @@ def paley2(n: int):
 def get_hadamard(n: int):
     global had_dict, primes
 
-    if not had_dict:
+    if not had_dict or primes is None:
         load_constants()
 
     if n in had_dict: return had_dict[n]
