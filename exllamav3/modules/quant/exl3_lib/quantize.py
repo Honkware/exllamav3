@@ -875,6 +875,215 @@ def prepare_H_out(H_out: torch.Tensor, sv: torch.Tensor, quant_args: dict, verbo
     return L_out.to(device), Ho.to(device)
 
 
+def prepare_H_out_batch(
+    H_out_list: list[torch.Tensor],
+    sv_list: list[torch.Tensor],
+    quant_args_list: list[dict],
+    device: torch.device,
+    *,
+    shared_H_out: bool = False,
+) -> torch.Tensor:
+    """
+    Batched equivalent of [prepare_H_out(ho, sv, qa, False, device)[0] for ...], producing
+    a (B, n, n) block-16 LDL factor tensor on `device` with zero-filled diagonal blocks.
+
+    Even when all experts share one raw `H_out` tensor (e.g. symlinked `_shared_layer_{L}_experts_down.safetensors`),
+    each expert's distinct `sv` vector is applied exactly inside the Hadamard rotation and batched `cholesky_ex` +
+    16x16 block inversion. Any matrix whose Cholesky fails falls back individually to `prepare_H_out()`.
+    """
+    B = len(sv_list)
+    n = H_out_list[0].shape[0]
+    b = 16
+    assert n % b == 0
+    m = n // b
+    if device.type == "cuda":
+        load_linalg(device)
+
+    Ls = torch.empty((B, n, n), dtype = torch.float, device = device)
+    # Cap per-chunk working set dynamically to fit free VRAM
+    if device.type == "cuda":
+        chunk = max(1, min(B, _batch_chunk_elems(device) // max(n * n, 1)))
+    else:
+        chunk = B
+    dr_m = torch.arange(m, device = device)
+    H_shared = H_out_list[0].to(device, torch.float) if shared_H_out else None
+
+    for c0 in range(0, B, chunk):
+        c1 = min(c0 + chunk, B)
+        C = c1 - c0
+        s = torch.stack([sv.flatten().to(device, torch.float) for sv in sv_list[c0:c1]])  # (C, n)
+        if shared_H_out:
+            Ho_b = H_shared.unsqueeze(0) * s.unsqueeze(1)
+        else:
+            Ho_b = torch.stack([ho.to(device, torch.float) for ho in H_out_list[c0:c1]]) * s.unsqueeze(1)
+        Ho_b *= s.unsqueeze(2)
+        blockwise_preapply_had_r_(Ho_b, had_n)
+        blockwise_preapply_had_l_(Ho_b, had_n)
+        d_mean = Ho_b.diagonal(dim1 = -2, dim2 = -1).mean(dim = -1).clamp_min(1e-30)
+        Ho_b /= d_mean.view(C, 1, 1)
+        sigmas = torch.tensor(
+            [qa.get("sigma_reg_out", qa.get("sigma_reg", 0.025)) for qa in quant_args_list[c0:c1]],
+            dtype = torch.float,
+            device = device,
+        )
+        Ho_b.diagonal(dim1 = -2, dim2 = -1).add_(sigmas.unsqueeze(-1))
+
+        L_b, info = torch.linalg.cholesky_ex(Ho_b)
+        del Ho_b
+        bad_mask = info != 0
+        has_bad = bool(bad_mask.any().item())
+        if not has_bad:
+            DL = torch.diagonal(L_b.reshape(C, m, b, m, b), dim1 = 1, dim2 = 3).permute(0, 3, 1, 2)  # (C, m, b, b)
+            DL = torch.linalg.inv(DL.reshape(C * m, b, b))
+            L_b = torch.bmm(
+                L_b.view(C, n, m, b).permute(0, 2, 1, 3).reshape(C * m, n, b), DL
+            ).view(C, m, n, b).permute(0, 2, 1, 3).reshape(C, n, n).contiguous()
+            L_b.view(C, m, b, m, b)[:, dr_m, :, dr_m, :] = 0
+            Ls[c0:c1] = L_b
+        else:
+            bad_list = bad_mask.tolist()
+            good_idx = [i for i, bad in enumerate(bad_list) if not bad]
+            if good_idx:
+                Lg = L_b[good_idx]
+                Cg = Lg.shape[0]
+                DL = torch.diagonal(Lg.reshape(Cg, m, b, m, b), dim1 = 1, dim2 = 3).permute(0, 3, 1, 2)
+                DL = torch.linalg.inv(DL.reshape(Cg * m, b, b))
+                Lg = torch.bmm(
+                    Lg.view(Cg, n, m, b).permute(0, 2, 1, 3).reshape(Cg * m, n, b), DL
+                ).view(Cg, m, n, b).permute(0, 2, 1, 3).reshape(Cg, n, n).contiguous()
+                Lg.view(Cg, m, b, m, b)[:, dr_m, :, dr_m, :] = 0
+                for dst_i, src_i in enumerate(good_idx):
+                    Ls[c0 + src_i] = Lg[dst_i]
+            for i, bad in enumerate(bad_list):
+                if bad:
+                    idx = c0 + i
+                    ho_src = H_shared if shared_H_out else H_out_list[idx]
+                    Ls[idx], _ = prepare_H_out(ho_src, sv_list[idx], quant_args_list[idx], False, device)
+        del L_b
+    return Ls
+
+
+def ldlq_2hess_batched(
+    weights: torch.Tensor,
+    Ls_in: torch.Tensor,
+    Ls_out: torch.Tensor,
+    quant_args: dict,
+    pb: ProgressBar | None = None,
+    *,
+    tile_quant_fn = None,
+):
+    """
+    Batched two-sided LDLQ over B same-shape (k, n) tensors with per-tensor (L_in, L_out).
+
+    Mathematically identical to running `ldlq_2hess()` per batch element: quantizes 16x16 tiles along
+    anti-diagonals across all B tensors in one `quantize_tiles_multigpu` call per step, uses contiguous
+    row/column slices of `Lk`/`Ln` (zero fancy gather), and eliminates per-step `.item()` GPU syncs.
+
+    :param weights: (B, k, n) float tensor on the quant device
+    :param Ls_in: (B, k, k) or broadcastable (1, k, k) block-16 LDL input factors (zero diagonal)
+    :param Ls_out: (B, n, n) block-16 LDL output factors (zero diagonal)
+    :return: (weight_q (B, k, n), encoded (B, k // 16, n // 16, 256) int16)
+    """
+    B, size_k, size_n = weights.shape
+    assert size_k % 16 == 0 and size_n % 16 == 0
+    assert Ls_in.shape in ((B, size_k, size_k), (1, size_k, size_k))
+    assert Ls_out.shape == (B, size_n, size_n)
+
+    device = weights.device
+    tiles_k, tiles_n = size_k // 16, size_n // 16
+    steps = tiles_k + tiles_n - 1
+    q_fn = tile_quant_fn if tile_quant_fn is not None else quantize_tiles_multigpu
+    devices = quant_args["devices"] if tile_quant_fn is None else []
+
+    def _run_chunk(w_c: torch.Tensor, li_c: torch.Tensor, lo_c: torch.Tensor, use_pb: bool):
+        C = w_c.shape[0]
+        Lk = li_c.expand(C, size_k, size_k).clone()
+        Lk.diagonal(dim1 = -2, dim2 = -1).fill_(1.0)
+        Ln = lo_c.clone()
+        Ln.diagonal(dim1 = -2, dim2 = -1).fill_(1.0)
+
+        F = torch.zeros((C, size_k, size_n), dtype = torch.float, device = device)
+        w_q = torch.zeros_like(w_c)
+        enc = torch.zeros((C, tiles_k, tiles_n, 256), dtype = torch.short, device = device)
+
+        W4 = w_c.view(C, tiles_k, 16, tiles_n, 16)
+        Q4 = w_q.view(C, tiles_k, 16, tiles_n, 16)
+        F4 = F.view(C, tiles_k, 16, tiles_n, 16)
+        perm, perm_i = tensor_core_perm(device), tensor_core_perm_i(device)
+
+        for step, s in enumerate(range(steps - 1, -1, -1)):
+            a_lo = max(0, s - (tiles_n - 1))
+            a_hi = min(tiles_k - 1, s)
+            T = a_hi - a_lo + 1
+            c_hi = s - a_lo
+            c_lo = s - a_hi
+
+            a_idx = torch.arange(a_lo, a_hi + 1, device = device)
+            c_idx = s - a_idx
+            # Separated advanced indices place T at dim 0 -> (T, C, 16, 16)
+            tiles_t = (W4[:, a_idx, :, c_idx, :] + F4[:, a_idx, :, c_idx, :]).permute(1, 0, 2, 3)
+            tiles_flat = tiles_t.reshape(C * T, 256)
+            quant_w, quant_i = q_fn(tiles_flat[:, perm].contiguous(), quant_args)
+            quant_w = quant_w[:, perm_i].view(C, T, 16, 16)
+
+            Q4[:, a_idx, :, c_idx, :] = quant_w.permute(1, 0, 2, 3)
+            enc[:, a_idx, c_idx] = quant_i.view(C, T, 256)
+
+            if s > 0:
+                dE = W4[:, a_idx, :, c_idx, :].permute(1, 0, 2, 3) - quant_w
+                k_hi = (a_hi + 1) * 16
+                n_hi = (c_hi + 1) * 16
+                # Contiguous slice of Ln reversed along tile axis to match descending c_idx = s - a_idx
+                Ln_tiles = Ln[:, c_lo * 16 : n_hi, :n_hi].view(C, T, 16, n_hi).flip(1)
+                right = torch.bmm(dE.reshape(C * T, 16, 16), Ln_tiles.reshape(C * T, 16, n_hi))
+                Lk_rows = Lk[:, a_lo * 16 : k_hi, :k_hi]  # (C, T * 16, k_hi)
+                F[:, :k_hi, :n_hi].baddbmm_(Lk_rows.transpose(1, 2), right.reshape(C, T * 16, n_hi))
+
+            if use_pb and step % 4 == 0:
+                pb.update(min(tiles_k, step * tiles_k // steps))
+
+        del Lk, Ln, F
+        return w_q, enc
+
+    def _exec():
+        if device.type == "cuda":
+            free_vram = device_mem_info(device)[0]
+            # Per-item working bytes: Lk + Ln + F + w_q + encoded + peak right bmm buffer
+            t_max = min(tiles_k, tiles_n)
+            per_item = (
+                size_k * size_k + size_n * size_n + 2 * size_k * size_n + t_max * 16 * size_n
+            ) * 4 + tiles_k * tiles_n * 512
+            budget = max(per_item, int(free_vram * 0.5))
+            chunk = max(1, min(B, budget // max(per_item, 1)))
+        else:
+            chunk = B
+
+        if chunk >= B:
+            return _run_chunk(weights, Ls_in, Ls_out, pb is not None)
+
+        weight_q_out = torch.empty_like(weights)
+        encoded_out = torch.empty((B, tiles_k, tiles_n, 256), dtype = torch.short, device = device)
+        for c0 in range(0, B, chunk):
+            c1 = min(c0 + chunk, B)
+            li_c = Ls_in if Ls_in.shape[0] == 1 else Ls_in[c0:c1]
+            wq_c, enc_c = _run_chunk(weights[c0:c1], li_c, Ls_out[c0:c1], pb is not None and c0 == 0)
+            weight_q_out[c0:c1] = wq_c
+            encoded_out[c0:c1] = enc_c
+            del wq_c, enc_c
+        return weight_q_out, encoded_out
+
+    if device.type == "cuda" and devices:
+        for d in devices:
+            torch.cuda.synchronize(d)
+        main_stream = get_quant_stream(devices[0])
+        with torch.cuda.stream(main_stream):
+            out = _exec()
+            for d in devices:
+                torch.cuda.synchronize(d)
+        return out
+    return _exec()
+
+
 def fallback_quant(
     weight: torch.Tensor,
     q_device: torch.Tensor,
@@ -2434,13 +2643,38 @@ def quantize_exl3_batch(
 
         # Quantize
         scaled = qa0.get("scaled_hessian")
+        has_hout = any(quant_args_list[t].get("H_out") is not None for t in batch_idx)
+        all_have_hout = has_hout and all(quant_args_list[t].get("H_out") is not None for t in batch_idx)
         # A shared H_data serves many groups spread over several device threads; cache the
         # device copies of L (and H, below) in the dict so each device pays the transfer
         # once per layer instead of once per group. A benign race can duplicate a copy;
         # the loser's tensor is simply collected
         dev_cache = H_datas[batch_idx[0]].setdefault("dev_cache", {}) if shared_H else None
         orig_H_local = {}
-        if shared_H and not scaled:
+        if has_hout and not all_have_hout:
+            # Defensive fallback for mixed H_out / non-H_out direct callers
+            outs = {}
+            for t in batch_idx:
+                qa_t = quant_args_list[t]
+                wr_t = regs[t][0]
+                if scaled:
+                    L_t = scaled_ldl(original_H(H_datas[t], device, cache = shared_H), regs[t][1], qa_t)
+                else:
+                    L_t = finalized[t][1].to(device)
+                if qa_t.get("H_out") is not None:
+                    L_out_t, _ = prepare_H_out(qa_t["H_out"], regs[t][2], qa_t, verbose, device)
+                    wq_t, enc_t = ldlq_2hess(wr_t.to(device), L_t, L_out_t, qa_t, None)
+                    del L_out_t
+                else:
+                    wq_t, enc_t = ldlq(wr_t, L_t, qa_t, None)
+                del L_t
+                regs[t][0] = None
+                outs[t] = (wr_t, wq_t, enc_t)
+            weight_rs = [outs[t][0] for t in batch_idx]
+            weight_qs = [outs[t][1] for t in batch_idx]
+            encodeds = [outs[t][2] for t in batch_idx]
+            del outs
+        elif shared_H and not scaled and not all_have_hout:
             L = dev_cache.get(("L", device.index))
             if L is None:
                 L = finalized[batch_idx[0]][1].to(device)
@@ -2455,10 +2689,9 @@ def quantize_exl3_batch(
             weight_qs = list(torch.split(weight_q_cat, widths, dim = 1))
             encodeds = list(torch.split(encoded_cat, [w // 16 for w in widths], dim = 1))
         else:
-            # Per-tensor L: same-shape tensors stack into one batched pass. With scaled Hessians a shared
-            # H no longer means a shared L, so the concatenated layout above is replaced by stacks per
-            # shape (gate/up of a group of experts are one stack; q/k/v fall into two). Each stack's L
-            # is factored here and released with the pass, so the extra memory is one stack's worth
+            # Per-tensor L (or shared L broadcast for 2-sided YAQA): same-shape tensors stack into one
+            # batched pass. With scaled Hessians a shared H no longer means a shared L, so each stack's
+            # L is factored here and released with the pass.
             by_shape = {}
             for t in batch_idx:
                 by_shape.setdefault(tuple(regs[t][0].shape), []).append(t)
@@ -2471,12 +2704,33 @@ def quantize_exl3_batch(
                             orig_H_local[t] = ho
                     Ls = scaled_ldl_batch(H_origs, [regs[t][1] for t in ts], [quant_args_list[t] for t in ts], shared_H)
                     del H_origs
+                elif shared_H:
+                    L_shared = dev_cache.get(("L", device.index))
+                    if L_shared is None:
+                        L_shared = finalized[ts[0]][1].to(device)
+                        dev_cache[("L", device.index)] = L_shared
+                    Ls = L_shared.unsqueeze(0)
                 else:
                     Ls = torch.stack([finalized[t][1].to(device) for t in ts])
                 weight_r_stack = torch.stack([regs[t][0] for t in ts])
                 for t in ts:
                     regs[t][0] = None
-                weight_q_stack, encoded_stack = ldlq_batched(weight_r_stack, Ls, qa0, pb if len(by_shape) == 1 else None)
+                if all_have_hout:
+                    ho_list = [quant_args_list[t]["H_out"] for t in ts]
+                    shared_H_out = all(ho is ho_list[0] for ho in ho_list)
+                    Ls_out = prepare_H_out_batch(
+                        ho_list,
+                        [regs[t][2] for t in ts],
+                        [quant_args_list[t] for t in ts],
+                        device,
+                        shared_H_out = shared_H_out,
+                    )
+                    weight_q_stack, encoded_stack = ldlq_2hess_batched(
+                        weight_r_stack, Ls, Ls_out, qa0, pb if len(by_shape) == 1 else None
+                    )
+                    del Ls_out
+                else:
+                    weight_q_stack, encoded_stack = ldlq_batched(weight_r_stack, Ls, qa0, pb if len(by_shape) == 1 else None)
                 del Ls
                 for t, wr, wq, enc in zip(ts, weight_r_stack.unbind(0), weight_q_stack.unbind(0), encoded_stack.unbind(0)):
                     outs[t] = (wr, wq, enc)

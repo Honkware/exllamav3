@@ -673,6 +673,62 @@ def _linear_has_hout(args, linear) -> bool:
         return False
 
 
+class _HoutLayerCache:
+    """Thread-safe, symlink-deduplicated CPU cache for unpacked `hout` matrices within one layer.
+
+    When all 256 routed `down_proj` experts symlink to `_shared_layer_{L}_experts_down.safetensors`,
+    the matrix is read and unpacked exactly once per layer, and every expert receives the same
+    Tensor object (enabling `shared_H_out=True` in `prepare_H_out_batch`). Entries are freed
+    immediately once their last consumer finishes.
+    """
+
+    def __init__(self, args: dict, linears: list, hout_keys: set[str]):
+        self.lock = threading.Lock()
+        self.cache: dict[str, torch.Tensor] = {}
+        self.real_by_key: dict[str, str] = {}
+        self.out_by_key: dict[str, int] = {}
+        self.remaining: dict[str, int] = {}
+        hess_dir = args.get("hessians")
+        if not hess_dir or not hout_keys:
+            return
+        for l in linears:
+            if l.key not in hout_keys:
+                continue
+            rp = os.path.realpath(os.path.join(hess_dir, l.key + ".safetensors"))
+            self.real_by_key[l.key] = rp
+            self.out_by_key[l.key] = l.out_features
+            self.remaining[rp] = self.remaining.get(rp, 0) + 1
+
+    def get(self, linear) -> torch.Tensor | None:
+        rp = self.real_by_key.get(linear.key)
+        if rp is None:
+            return None
+        with self.lock:
+            t = self.cache.get(rp)
+            if t is not None:
+                return t
+        with safe_open(rp, framework = "pt", device = "cpu") as f:
+            t = unpack_sym(f.get_tensor("hout"), linear.out_features)
+        assert t.shape == (linear.out_features, linear.out_features), f"{linear.key}: hout shape"
+        with self.lock:
+            existing = self.cache.get(rp)
+            if existing is not None:
+                return existing
+            self.cache[rp] = t
+            return t
+
+    def release(self, group: list) -> None:
+        with self.lock:
+            for l in group:
+                rp = self.real_by_key.get(l.key)
+                if rp is None or rp not in self.remaining:
+                    continue
+                self.remaining[rp] -= 1
+                if self.remaining[rp] <= 0:
+                    del self.remaining[rp]
+                    self.cache.pop(rp, None)
+
+
 def _adaptive_max_stack(devices, base: int = 16, cap: int = 64) -> int:
     if not devices:
         return base
@@ -687,30 +743,35 @@ def _adaptive_max_stack(devices, base: int = 16, cap: int = 64) -> int:
     return base
 
 
-def group_quant_linears(linears, strategy, capture_H, max_cat_cols = 32768, max_stack = 16, singletons = None):
+def group_quant_linears(linears, strategy, capture_H, max_cat_cols = 32768, max_stack = 16, singletons = None,
+                        hout_keys = None):
     """
     Partition linears into groups for batched quantization. Tensors sharing a Hessian (same qmap) at the same
     bitrate concatenate along out_features; leftover same-shape, same-bitrate tensors with individual Hessians
-    (block-sparse down projections) stack with per-tensor L. Group sizes are capped so the LDLQ work buffers
-    stay modest. Returns a list of groups; singleton groups take the plain per-tensor path.
+    (block-sparse down projections) stack with per-tensor L. When `hout_keys` is provided, two-sided YAQA
+    tensors are stacked only with other same-shape, same-bitrate two-sided tensors (never concatenated across
+    columns and never mixed with one-sided tensors). Group sizes are capped so work buffers stay modest.
     """
     if capture_H is None:
         return [[linear] for linear in linears]
 
     groups = []
     shared = {}
+    loners = {}
     for linear in linears:
         K = strategy[linear.key]
         if K == 16 or linear.qmap not in capture_H or (singletons and id(linear) in singletons):
             groups.append([linear])
+        elif hout_keys and linear.key in hout_keys:
+            # Never concatenate 2-sided tensors along columns or mix with 1-sided tensors; stack same-shape.
+            loners.setdefault((linear.in_features, linear.out_features, K, True), []).append(linear)
         else:
             shared.setdefault((linear.qmap, K, linear.in_features), []).append(linear)
 
-    loners = {}
     for (qmap, K, k), ls in shared.items():
         if len(ls) == 1:
             linear = ls[0]
-            loners.setdefault((linear.in_features, linear.out_features, K), []).append(linear)
+            loners.setdefault((linear.in_features, linear.out_features, K, False), []).append(linear)
             continue
         # Shared-Hessian group: chunk by total column count
         cap = max(ls[0].out_features, min(max_cat_cols, int(3.5e8) // k))
@@ -724,7 +785,7 @@ def group_quant_linears(linears, strategy, capture_H, max_cat_cols = 32768, max_
         if chunk:
             groups.append(chunk)
 
-    for (k, n, K), ls in loners.items():
+    for (k, n, K, _is_hout), ls in loners.items():
         # Same-shape stacking group: chunk by batch size
         cap = max(1, min(max_stack, int(3.5e8) // (k * n)))
         for i in range(0, len(ls), cap):
@@ -794,17 +855,24 @@ def quantize_linears_single(args, linears, config, strategy, idx, devices, devic
     out_hess = get_out_hessian_diags(args, linears)
     qmap_remaining = _qmap_refcounts(linears, capture_H)
 
-    # Batched group quantization has no two-sided LDLQ: per-tensor path when precomputed Hessians are in play
     allow_grouping = state is not None and not args["image_dump"] and not args["verbose"]
-    hout_singletons = (
-        {id(l) for l in linears if _linear_has_hout(args, l)}
+    batch_hout = allow_grouping and args.get("hessians_two_sided") and os.environ.get("EXL3_NO_BATCH_HOUT", "0") != "1"
+    hout_keys = (
+        {l.key for l in linears if _linear_has_hout(args, l)}
         if (allow_grouping and args.get("hessians_two_sided"))
+        else set()
+    )
+    hout_singletons = (
+        {id(l) for l in linears if l.key in hout_keys}
+        if (hout_keys and not batch_hout)
         else None
     )
+    hout_cache = _HoutLayerCache(args, linears, hout_keys) if batch_hout else None
     groups = group_quant_linears(
         linears, strategy, capture_H if allow_grouping else None,
         max_stack = _adaptive_max_stack(devices),
         singletons = hout_singletons,
+        hout_keys = hout_keys if batch_hout else None,
     )
 
     for group in groups:
@@ -819,6 +887,9 @@ def quantize_linears_single(args, linears, config, strategy, idx, devices, devic
                     out_hessian_diag = out_hess.get(l.key),
                     key = l.key,
                 ) for l in group]
+            if hout_cache is not None and group[0].key in hout_keys:
+                for l, qa in zip(group, quant_args_list):
+                    qa["H_out"] = hout_cache.get(l)
             with Timer() as t:
                 proxy_errs = convert_exl3_group(
                     group,
@@ -829,6 +900,10 @@ def quantize_linears_single(args, linears, config, strategy, idx, devices, devic
                 for linear in group:
                     assert isinstance(linear.inner, LinearEXL3)
                     if not exl3_quantize.NO_SWAP: linear.inner.swap_cpu()
+            for qa in quant_args_list:
+                qa.pop("H_out", None)
+            if hout_cache is not None:
+                hout_cache.release(group)
             time_str = f"  [{t.interval / len(group):4.2f} s]"
             for linear, quant_args, proxy_err in zip(group, quant_args_list, proxy_errs):
                 print_quantized_linear(config, linear, quant_args, proxy_err, time_str)
@@ -867,6 +942,9 @@ def quantize_linears_single(args, linears, config, strategy, idx, devices, devic
                     save_reg = sr,
                 )
                 H_data_ = None
+                quant_args.pop("H_out", None)
+                if hout_cache is not None:
+                    hout_cache.release(group)
                 assert isinstance(linear.inner, LinearEXL3)
                 if not exl3_quantize.NO_SWAP: linear.inner.swap_cpu()
             print_quantized_linear(config, linear, quant_args, proxy_err, f"  [{t.interval:4.2f} s]")
@@ -895,15 +973,23 @@ def quantize_linears_parallel(args, linears, config, strategy, idx, devices, dev
     global curr_progress, max_progress
 
     allow_grouping = state is not None and not args["verbose"]
-    hout_singletons = (
-        {id(l) for l in linears if _linear_has_hout(args, l)}
+    batch_hout = allow_grouping and args.get("hessians_two_sided") and os.environ.get("EXL3_NO_BATCH_HOUT", "0") != "1"
+    hout_keys = (
+        {l.key for l in linears if _linear_has_hout(args, l)}
         if (allow_grouping and args.get("hessians_two_sided"))
+        else set()
+    )
+    hout_singletons = (
+        {id(l) for l in linears if l.key in hout_keys}
+        if (hout_keys and not batch_hout)
         else None
     )
+    hout_cache = _HoutLayerCache(args, linears, hout_keys) if batch_hout else None
     groups = group_quant_linears(
         linears, strategy, capture_H if allow_grouping else None,
         max_stack = _adaptive_max_stack(devices),
         singletons = hout_singletons,
+        hout_keys = hout_keys if batch_hout else None,
     )
 
     # Dynamic work-stealing queue (largest groups first): avoids tail idle gaps when group counts
@@ -953,11 +1039,18 @@ def quantize_linears_parallel(args, linears, config, strategy, idx, devices, dev
                             out_sensitivity = out_sens.get(l.key), out_hessian_diag = out_hess.get(l.key), key = l.key)
                         for l in group
                     ]
+                    if hout_cache is not None and group[0].key in hout_keys:
+                        for l, qa in zip(group, quant_args_list):
+                            qa["H_out"] = hout_cache.get(l)
                     proxy_errs = convert_exl3_group(
                         group,
                         [capture_H[l.qmap] for l in group],
                         quant_args_list,
                     )
+                    for qa in quant_args_list:
+                        qa.pop("H_out", None)
+                    if hout_cache is not None:
+                        hout_cache.release(group)
                     for linear, quant_args_local, proxy_err in zip(group, quant_args_list, proxy_errs):
                         assert isinstance(linear.inner, LinearEXL3)
                         if not exl3_quantize.NO_SWAP: linear.inner.swap_cpu()
@@ -985,6 +1078,9 @@ def quantize_linears_parallel(args, linears, config, strategy, idx, devices, dev
                     override_swap_device = device_idx
                 )
                 H_data_ = None
+                quant_args_local.pop("H_out", None)
+                if hout_cache is not None:
+                    hout_cache.release(group)
                 assert isinstance(linear.inner, LinearEXL3)
                 if not exl3_quantize.NO_SWAP: linear.inner.swap_cpu()
 
