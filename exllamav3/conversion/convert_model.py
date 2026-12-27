@@ -109,7 +109,7 @@ parser.add_argument("--no_swap", action = "store_true", help = "Keep weights, He
 parser.add_argument("--max_module", type = int, help = "End quantization after this many modules, includes embedding and norm layers (for debug purposes)", default = None)
 
 group = parser.add_mutually_exclusive_group()
-group.add_argument("--out_scales", type = str, default = "auto", choices = ["auto", "always", "never", "yaqa"], help = "Output channel scales: always, never, auto (default): always, except for gate and up projections of gated MLPs whose calibration statistics predict a lower error without, or yaqa: per-channel scales that account for how much each output channel matters, from the diagonal of the output-side Hessians in --hessians (tensors without one are treated as in auto)")
+group.add_argument("--out_scales", type = str, default = None, choices = ["auto", "always", "never", "yaqa"], help = "Output channel scales: always, never, auto (default): always, except for gate and up projections of gated MLPs whose calibration statistics predict a lower error without, or yaqa: per-channel scales that account for how much each output channel matters, from the diagonal of the output-side Hessians in --hessians (tensors without one are treated as in auto)")
 
 parser.add_argument("--override_anyway", action = "store_true", help = "Allow resuming even when overriding settings that will break the existing job.")
 
@@ -393,8 +393,14 @@ def prepare(args) -> (dict, dict, bool, str):
     # Momentary args
     in_args["image_dump"] = args.image_dump
     in_args["verbose"] = args.verbose
-    in_args["apply_out_scales"] = {"always": True, "never": False, "auto": None, "yaqa": None}[args.out_scales]
-    in_args["out_scales_hessian"] = args.out_scales == "yaqa"
+    if args.out_scales is not None:
+        in_args["apply_out_scales"] = {"always": True, "never": False, "auto": None, "yaqa": None}[args.out_scales]
+        in_args["out_scales_hessian"] = args.out_scales == "yaqa"
+    else:
+        if "apply_out_scales" not in in_args:
+            in_args["apply_out_scales"] = None
+        if "out_scales_hessian" not in in_args:
+            in_args["out_scales_hessian"] = False
     if in_args["out_scales_hessian"] and not in_args["hessians"]:
         return None, None, False, "--out_scales yaqa takes its output-side Hessians from --hessians"
     if in_args["hessians_one_sided"] and not in_args["hessians"]:
@@ -1701,11 +1707,17 @@ def main(args, job_state):
     if args.get("hessians"):
         # Precomputed Hessians with an input-side factor replace the online capture: no calibration state, no forward
         # passes. An export with output-side factors only adds two-sided LDLQ to the normal calibrated conversion
-        probe = next((f for f in sorted(os.listdir(args["hessians"])) if f.endswith(".safetensors") and "layers." in f), None)
-        assert probe, f"No per-tensor Hessian files in {args['hessians']}"
-        with safe_open(os.path.join(args["hessians"], probe), framework = "pt", device = "cpu") as f:
-            ext_hin = "hin" in f.keys()
-            ext_hout = "hout" in f.keys()
+        probes = [f for f in sorted(os.listdir(args["hessians"])) if f.endswith(".safetensors") and "layers." in f]
+        assert probes, f"No per-tensor Hessian files in {args['hessians']}"
+        ext_hin = False
+        ext_hout = False
+        for probe in probes:
+            with safe_open(os.path.join(args["hessians"], probe), framework = "pt", device = "cpu") as f:
+                keys = f.keys()
+                ext_hin = ext_hin or ("hin" in keys)
+                ext_hout = ext_hout or ("hout" in keys)
+            if ext_hin and ext_hout:
+                break
         args["hessians_two_sided"] = ext_hout and not args.get("hessians_one_sided")
         print(
             f" -- Using precomputed Hessians: {args['hessians']}" +

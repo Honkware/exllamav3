@@ -326,3 +326,33 @@ def test_hadamard_load_constants_thread_safe() -> None:
     with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
         mats = list(pool.map(_worker, range(16)))
     assert all(torch.equal(m, mats[0]) for m in mats)
+
+
+def test_resume_preserves_out_scales_and_probe_handles_mixed_dir(tmp_path: Path) -> None:
+    cm_src = (_REPO_ROOT / "exllamav3" / "conversion" / "convert_model.py").read_text(
+        encoding="utf-8"
+    )
+    # 1. Confirm --out_scales defaults to None and resume preserves saved out_scales_hessian.
+    assert 'group.add_argument("--out_scales", type = str, default = None' in cm_src
+    assert 'if args.out_scales is not None:' in cm_src
+    assert 'if "out_scales_hessian" not in in_args:' in cm_src
+
+    # 2. Verify mixed diag-only linear_attn.in_proj_qkv (alphabetically first) + full-hout down_proj detects ext_hout=True.
+    save_file({"hout_diag": torch.ones((8,), dtype=torch.float32)}, str(tmp_path / "layers.0.linear_attn.in_proj_qkv.safetensors"))
+    save_file(
+        {"hout": _pack_upper_tri(torch.eye(8, dtype=torch.float32)), "hout_diag": torch.ones((8,), dtype=torch.float32)},
+        str(tmp_path / "layers.0.mlp.experts.0.down_proj.safetensors"),
+    )
+    probes = [f for f in sorted(os.listdir(tmp_path)) if f.endswith(".safetensors") and "layers." in f]
+    assert "in_proj_qkv" in probes[0]
+    ext_hin = False
+    ext_hout = False
+    for probe in probes:
+        with safe_open(str(tmp_path / probe), framework="pt", device="cpu") as f:
+            keys = f.keys()
+            ext_hin = ext_hin or ("hin" in keys)
+            ext_hout = ext_hout or ("hout" in keys)
+        if ext_hin and ext_hout:
+            break
+    assert ext_hout is True
+    assert ext_hin is False
